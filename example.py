@@ -1,10 +1,12 @@
 # Import the Jacobian engine from engine.py into a different file
-from engine import JacobianPINNEngine
+#from engine import JacobianPINNEngine
 
 engine = JacobianPINNEngine(
-    sine_model_path="/content/sine_odd_and_even_loss.keras",
-    power_model_path="/content/power_model.keras",
-    exponential_model_path="/content/exponential_model.keras"
+    sine_model_path="/content/valley_sine_final.keras",
+    power_model_path="/content/power_rule_valley_pinn (2).keras",
+    exponential_model_path="/content/exponential_valley_pinn_log_scaled (1).keras",
+    sinh_model_path = "/content/sinh_valley_pinn_log_scaled (1).keras",
+    cosine_model_path = "/content/cosine_valley_normalized (1).keras"
 )
 
 system = [
@@ -16,7 +18,7 @@ system = [
 
             {
                 "variable": "x",
-                "function": "power",
+                "function": "sinh",
                 "coefficient": 2.0,
                 "parameter": 3.0
             },
