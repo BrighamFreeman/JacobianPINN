@@ -2,6 +2,121 @@ import numpy as np
 import tensorflow as tf
 
 
+@tf.keras.utils.register_keras_serializable(package="Valley", name="Valley")
+class LegacyValley(tf.keras.layers.Layer):
+    """Original sine/cosine/power/exponential activation (multiplier 5)."""
+
+    def call(self, inputs):
+        x = tf.convert_to_tensor(inputs)
+        two = tf.constant(2.0, dtype=x.dtype)
+        sech_x = tf.exp(tf.math.log(two) + x - tf.nn.softplus(two * x))
+        return 5 * (x**3 * tf.tanh(x) * sech_x)
+
+    def get_config(self):
+        return super().get_config()
+
+
+# Must match the custom layer used when training the saved model.
+@tf.keras.utils.register_keras_serializable(package="ValleyLog")
+class Valley(tf.keras.layers.Layer):
+    def call(self, inputs):
+        x = tf.convert_to_tensor(inputs)
+        two = tf.constant(2.0, dtype=x.dtype)
+        sech_x = tf.exp(tf.math.log(two) + x - tf.nn.softplus(two * x))
+        return 10 * (x**3 * tf.tanh(x) * sech_x)
+
+    def get_config(self):
+        return super().get_config()
+
+
+@tf.keras.utils.register_keras_serializable(package="ValleyLog")
+class PINNLayerNormalization(tf.keras.layers.LayerNormalization):
+    """Last-axis normalization with an explicit differentiable variance."""
+
+    def call(self, inputs):
+        mean = tf.reduce_mean(inputs, axis=-1, keepdims=True)
+        centered = inputs - mean
+        variance = tf.reduce_mean(tf.square(centered), axis=-1, keepdims=True)
+        normalized = centered * tf.math.rsqrt(
+            variance + tf.cast(self.epsilon, inputs.dtype)
+        )
+        if self.scale:
+            normalized = normalized * self.gamma
+        if self.center:
+            normalized = normalized + self.beta
+        return normalized
+
+
+@tf.keras.utils.register_keras_serializable(package="ValleyLog")
+class LogScaledHardInitialConditions(tf.keras.layers.Layer):
+    """Decode the log-space correction to the physical sinh prediction."""
+
+    def __init__(self, log_limit=8.0, use_log_correction=True, **kwargs):
+        super().__init__(**kwargs)
+        self.log_limit = float(log_limit)
+        self.use_log_correction = bool(use_log_correction)
+        if self.log_limit <= 0:
+            raise ValueError("log_limit must be positive")
+
+    def call(self, inputs):
+        features, raw_correction = inputs
+        x = features[:, 0:1]
+        a = features[:, 1:2]
+        z = a * x
+
+        if self.use_log_correction:
+            # Smooth bound avoids exponential overflow.
+            limit = tf.cast(self.log_limit, z.dtype)
+            log_correction = limit * tf.tanh(raw_correction / limit)
+            correction = tf.exp(log_correction) / tf.cast(6.0, z.dtype)
+        else:
+            correction = raw_correction
+
+        # Both paths preserve u(0)=0, u_x(0)=a and u_xx(0)=0.
+        return z + z * tf.square(z) * correction
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            "log_limit": self.log_limit,
+            "use_log_correction": self.use_log_correction,
+        })
+        return config
+
+
+@tf.keras.utils.register_keras_serializable(package="ValleyLog")
+class LogScaledExponentialGain(tf.keras.layers.Layer):
+    """Learn g=log(u/A), with g(0)=0 and a smooth finite log bound."""
+
+    def __init__(self, log_limit=8.0, **kwargs):
+        super().__init__(**kwargs)
+        self.log_limit = float(log_limit)
+        if not np.isfinite(self.log_limit) or self.log_limit <= 0:
+            raise ValueError("log_limit must be finite and positive.")
+
+    def call(self, inputs):
+        features, raw_gain = inputs
+        x = features[:, 0:1]
+        limit = tf.cast(self.log_limit, raw_gain.dtype)
+        return limit * tf.tanh(x * raw_gain / limit)
+
+    def get_config(self):
+        return {**super().get_config(), "log_limit": self.log_limit}
+
+
+@tf.keras.utils.register_keras_serializable(package="ValleyLog")
+class ExponentialFromLogGain(tf.keras.layers.Layer):
+    """Decode physical u=A*exp(g); coefficient sign and zero are supported."""
+
+    def call(self, inputs):
+        features, log_gain = inputs
+        coefficient = features[:, 2:3]
+        return coefficient * tf.exp(log_gain)
+
+    def get_config(self):
+        return super().get_config()
+
+
 class JacobianPINNEngine:
 
     # --------------------------------------------------------
@@ -14,28 +129,57 @@ class JacobianPINNEngine:
         cosine_model_path,
         power_model_path,
         exponential_model_path,
-        dtype=tf.float64
+        dtype=tf.float64,
+        *,
+        sinh_model_path=None,
+        custom_objects=None
     ):
 
         self.DTYPE = dtype
 
+        # Older checkpoints saved this layer as "Valley>Valley". Their
+        # custom objects must be supplied to every legacy load, not just sinh.
+        # Legacy training used multiplier 5; sinh training used multiplier 10.
+        # For another legacy activation, pass its original class as
+        # custom_objects={"Valley": OriginalValley} (or "Valley>Valley").
+        supplied_objects = dict(custom_objects or {})
+        legacy_valley = supplied_objects.get(
+            "Valley>Valley", supplied_objects.get("Valley", LegacyValley)
+        )
+        legacy_custom_objects = {
+            "Valley": legacy_valley,
+            "Valley>Valley": legacy_valley,
+            "ValleyLog>Valley": Valley,
+            "PINNLayerNormalization": PINNLayerNormalization,
+            "ValleyLog>PINNLayerNormalization": PINNLayerNormalization,
+            "LogScaledExponentialGain": LogScaledExponentialGain,
+            "ValleyLog>LogScaledExponentialGain": LogScaledExponentialGain,
+            "ExponentialFromLogGain": ExponentialFromLogGain,
+            "ValleyLog>ExponentialFromLogGain": ExponentialFromLogGain,
+            **supplied_objects,
+        }
+
         self.sine_model = tf.keras.models.load_model(
             sine_model_path,
+            custom_objects=legacy_custom_objects,
             compile=False
         )
 
         self.power_model = tf.keras.models.load_model(
             power_model_path,
+            custom_objects=legacy_custom_objects,
             compile=False
         )
 
         self.exponential_model = tf.keras.models.load_model(
             exponential_model_path,
+            custom_objects=legacy_custom_objects,
             compile=False
         )
 
         self.cosine_model = tf.keras.models.load_model(
             cosine_model_path,
+            custom_objects=legacy_custom_objects,
             compile=False
         )
 
@@ -45,6 +189,22 @@ class JacobianPINNEngine:
         # This avoids a long if/elif chain later.
         # ----------------------------------------------------
 
+        # Sinh model takes [x, a]; amplitude is applied by _sinh_derivative.
+        self.sinh_model = None
+        if sinh_model_path is not None:
+            self.sinh_model = tf.keras.models.load_model(
+                sinh_model_path,
+                custom_objects={
+                    "Valley": Valley,
+                    "ValleyLog>Valley": Valley,
+                    "PINNLayerNormalization": PINNLayerNormalization,
+                    "ValleyLog>PINNLayerNormalization": PINNLayerNormalization,
+                    "LogScaledHardInitialConditions": LogScaledHardInitialConditions,
+                    "ValleyLog>LogScaledHardInitialConditions": LogScaledHardInitialConditions,
+                },
+                compile=False,
+            )
+
         self.derivative_registry = {
             "sine": self._sine_derivative,
             "sin": self._sine_derivative,
@@ -52,7 +212,8 @@ class JacobianPINNEngine:
             "exp": self._exponential_derivative,
             "exponential": self._exponential_derivative,
             "cos": self._cosine_derivative,
-            "cosine": self._cosine_derivative
+            "cosine": self._cosine_derivative,
+            "sinh": self._sinh_derivative
         }
 
 
@@ -278,6 +439,45 @@ class JacobianPINNEngine:
         return float(
             derivative.numpy()[0, 0]
         )
+
+
+    # --------------------------------------------------------
+    # Sinh PINN inference
+    # --------------------------------------------------------
+
+    def _sinh_derivative(
+        self,
+        variable_value,
+        coefficient,
+        parameter
+    ):
+        """Differentiate coefficient * sinh(parameter * x) using the PINN.
+
+        The saved model predicts sinh(a*x) from [x, a]. The leading
+        coefficient is an external amplitude. Autodiff already includes
+        the chain-rule factor from a; do not multiply by a a second time.
+        """
+        if self.sinh_model is None:
+            raise ValueError(
+                "Provide sinh_model_path when constructing JacobianPINNEngine."
+            )
+
+        x = tf.constant([[float(variable_value)]], dtype=self.DTYPE)
+        rate = tf.constant([[float(parameter)]], dtype=self.DTYPE)
+        amplitude = tf.constant([[float(coefficient)]], dtype=self.DTYPE)
+
+        with tf.GradientTape() as tape:
+            tape.watch(x)
+            prediction = amplitude * self.sinh_model(
+                tf.concat([x, rate], axis=1),
+                training=False,
+            )
+
+        derivative = tape.gradient(prediction, x)
+        if derivative is None:
+            raise RuntimeError("Sinh model derivative is unavailable.")
+
+        return float(derivative.numpy()[0, 0])
 
 
     # --------------------------------------------------------
@@ -515,6 +715,7 @@ class JacobianPINNEngine:
       Currently supported function types:
           - power
           - sine
+          - sinh
 
 
       BASIC SETUP
@@ -526,6 +727,15 @@ class JacobianPINNEngine:
               power_model_path="power_model.keras"
           )
 
+
+      To add sinh, also pass:
+          sinh_model_path="sinh_valley_pinn_log_scaled.keras"
+
+      Legacy models saved with "Valley>Valley" use the included LegacyValley
+      class with multiplier 5. Sinh uses Valley with multiplier 10.
+      For another legacy activation formula, provide the
+      original training class:
+          custom_objects={"Valley": OriginalValley}
 
       SYSTEM FORMAT
       -------------
@@ -561,6 +771,10 @@ class JacobianPINNEngine:
 
       TERM FORMAT
       -----------
+      Log-scaled exponential checkpoints return decoded physical u.
+      Use exponential_model_path="exponential_valley_pinn_log_scaled.keras".
+      The engine differentiates u directly; no manual rescaling is needed.
+
       Each term requires:
 
           variable
@@ -574,6 +788,7 @@ class JacobianPINNEngine:
                   "sine" or "sin"
                   "cosine" or "cos"
                   "exp" or "exponential"
+                  "sinh"
 
           coefficient
               Leading coefficient or amplitude.
@@ -586,6 +801,9 @@ class JacobianPINNEngine:
 
               sine:
                   coefficient * sin(parameter * x)
+
+              sinh:
+                  coefficient * sinh(parameter * x)
 
 
       EVALUATION POINT
@@ -605,6 +823,8 @@ class JacobianPINNEngine:
       The Power and Exponential functions are supported over the interval (0,1)
       The Exponential function supports exponential growth rates of 1 to 4, and coefficients of 0.01 to 2.0
       The Power function supports powers of 1 to 5.0, and coefficients of -5.0 to 5.0
+
+      The Sinh model uses x in [0, 1.5] and a in [0.01, 3.01].
 
       BUILDING THE JACOBIAN
       ---------------------
